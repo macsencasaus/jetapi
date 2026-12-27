@@ -2,11 +2,12 @@ package sites
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
+	"time"
 
-	"context"
 	"github.com/macsencasaus/jetapi/internal/scraper"
-	"golang.org/x/sync/errgroup"
+	"golang.org/x/net/html"
 )
 
 type JetPhotosResult struct {
@@ -35,113 +36,139 @@ func ScrapeJetPhotos(q *APIQueries) (*JetPhotosResult, error) {
 		return &JetPhotosResult{Reg: strings.ToUpper(reg)}, nil
 	}
 
-	URL := fmt.Sprintf("%s/photo/keyword/%s", jpHomeURL, reg)
+	URL := fmt.Sprintf("%s/search?keywords=%s&keywords-type=reg&keywords-contain=0", jpHomeURL, reg)
 	b, err := scraper.FetchHTML(URL)
 	if err != nil {
 		return nil, jpError("scraping search URL", reg, URL, err)
 	}
 
-	s := scraper.NewScraper(b)
-	defer s.Close()
+	defer b.Close()
 
-	pageLinks := []string{}
-	thumbnails := []string{}
-	for i := 0; i < q.Photos; i++ {
-		pageLink, err := s.ScrapeLinks("a", "result__photoLink", 1)
-		if err != nil {
-			if len(pageLinks) > 0 {
-				break
-			}
-			return nil, jpError("scraping aircraft pagelinks", reg, URL, err)
-		}
-
-		thumbnail, err := s.ScrapeLinks("img", "result__photo", 1)
-		if err != nil {
-			if len(thumbnails) > 0 {
-				break
-			}
-			return nil, jpError("scraping aircraft thumbnails", reg, URL, err)
-		}
-		pageLinks = append(pageLinks, pageLink[0])
-		thumbnails = append(thumbnails, thumbnail[0])
+	doc, err := html.Parse(b)
+	if err != nil {
+		return nil, jpError("parsing search page", reg, URL, err)
 	}
 
-	images := make([]ImageAttributes, len(pageLinks))
-
-	pageScraper := func(i int, link string) error {
-		photoURL := fmt.Sprintf("%s%s", jpHomeURL, link)
-		images[i].Link = photoURL
-		images[i].Thumbnail = "https:" + thumbnails[i]
-
-		b, err := scraper.FetchHTML(photoURL)
-		if err != nil {
-			return jpError("fetching HTML page", reg, URL, err)
-		}
-
-		s := scraper.NewScraper(b)
-		defer s.Close()
-
-		// photo links
-		photoLinkArr, err := s.ScrapeLinks("img", "large-photo__img", 1)
-		if err != nil {
-			return jpError("scraping photo links", reg, URL, err)
-		}
-		images[i].Image = photoLinkArr[0]
-
-		// registration + dates
-		res, err := s.ScrapeText("h4", "headerText4 color-shark", 3)
-		if err != nil {
-			return jpError("scraping registrating text", reg, URL, err)
-		}
-		images[i].DateTaken = res[1]
-		images[i].DateUploaded = res[2]
-
-		// aircraft
-		s.Advance("h2", "header-reset", 1)
-		res, err = s.ScrapeText("a", "link", 3)
-		if err != nil {
-			return jpError("scraping aircraft text", reg, URL, err)
-		}
-		images[i].Aircraft = res[0]
-		images[i].Airline = res[1]
-		images[i].Serial = strings.TrimSpace(res[2])
-
-		// location
-		s.Advance("h5", "header-reset", 1)
-		location, err := s.ScrapeText("a", "link", 1)
-		if err != nil {
-			return jpError("scraping location text", reg, URL, err)
-		}
-		images[i].Location = location[0]
-
-		// photographer
-		photographer, err := s.ScrapeText("h6", "header-reset", 1)
-		if err != nil {
-			return jpError("scraping photographer text", reg, URL, err)
-		}
-		images[i].Photographer = photographer[0]
-
-		return nil
+	cards := findAll(doc, func(n *html.Node) bool { return attr(n, "data-photo") != "" })
+	if len(cards) == 0 {
+		return nil, jpError("scraping search results", reg, URL, fmt.Errorf("no photos found"))
+	}
+	if len(cards) > q.Photos {
+		cards = cards[:q.Photos]
 	}
 
-	g, _ := errgroup.WithContext(context.Background())
-
-	for i, link := range pageLinks {
-		g.Go(func() error {
-			return pageScraper(i, link)
-		})
+	images := make([]ImageAttributes, len(cards))
+	for i, card := range cards {
+		images[i], err = parsePhotoCard(card)
+		if err != nil {
+			return nil, jpError("scraping photo card", reg, URL, err)
+		}
 	}
 
-	if err = g.Wait(); err != nil {
-		return nil, err
-	}
-
-	result := &JetPhotosResult{
+	return &JetPhotosResult{
 		Images: images,
 		Reg:    strings.ToUpper(reg),
+	}, nil
+}
+
+func parsePhotoCard(card *html.Node) (ImageAttributes, error) {
+	id := attr(card, "data-photo")
+
+	imgs := findAll(card, isTag("img"))
+	if len(imgs) == 0 || attr(imgs[0], "src") == "" {
+		return ImageAttributes{}, fmt.Errorf("no thumbnail for photo %s", id)
+	}
+	thumbnail := attr(imgs[0], "src")
+
+	image := ImageAttributes{
+		Link:      fmt.Sprintf("%s/photo/%s", jpHomeURL, id),
+		Thumbnail: thumbnail,
+		Image:     strings.Replace(thumbnail, "/400/", "/full/", 1),
 	}
 
-	return result, nil
+	for _, li := range findAll(card, isTag("li")) {
+		label, value, ok := strings.Cut(nodeText(li), ":")
+		if !ok {
+			continue
+		}
+		href := ""
+		if links := findAll(li, isTag("a")); len(links) > 0 {
+			value = nodeText(links[0])
+			href = attr(links[0], "href")
+		}
+		value = strings.TrimSpace(value)
+
+		switch strings.TrimSpace(label) {
+		case "Airline":
+			image.Airline = value
+		case "Aircraft":
+			image.Aircraft = value
+		case "Serial #":
+			image.Serial = value
+		case "Photo date":
+			image.DateTaken = formatJPDate(value)
+		case "Accepted":
+			image.DateUploaded = formatJPDate(value)
+		case "Location":
+			image.Location = jpLocation(value, href)
+		case "By":
+			image.Photographer = value
+		}
+	}
+
+	return image, nil
+}
+
+func jpLocation(text, href string) string {
+	if escaped, ok := strings.CutPrefix(href, "/airport/"); ok {
+		if name, err := url.PathUnescape(escaped); err == nil {
+			return name
+		}
+	}
+	return text
+}
+
+func formatJPDate(s string) string {
+	t, err := time.Parse(time.DateOnly, s)
+	if err != nil {
+		return s
+	}
+	return t.Format("Jan 2, 2006")
+}
+
+func isTag(tag string) func(*html.Node) bool {
+	return func(n *html.Node) bool { return n.Type == html.ElementNode && n.Data == tag }
+}
+
+func findAll(n *html.Node, match func(*html.Node) bool) []*html.Node {
+	var found []*html.Node
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if match(c) {
+			found = append(found, c)
+		}
+		found = append(found, findAll(c, match)...)
+	}
+	return found
+}
+
+func attr(n *html.Node, key string) string {
+	for _, a := range n.Attr {
+		if a.Key == key {
+			return a.Val
+		}
+	}
+	return ""
+}
+
+func nodeText(n *html.Node) string {
+	if n.Type == html.TextNode {
+		return n.Data
+	}
+	var sb strings.Builder
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		sb.WriteString(nodeText(c))
+	}
+	return sb.String()
 }
 
 func jpError(msg, reg, url string, err error) error {
